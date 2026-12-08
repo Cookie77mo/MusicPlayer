@@ -21,8 +21,8 @@ android {
         applicationId = "com.example.musicplayer"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -42,10 +42,6 @@ android {
         release {
             if (keystorePropsFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
-            }
-            optimization {
-                enable = true
-                packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
             }
         }
     }
