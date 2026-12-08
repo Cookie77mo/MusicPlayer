@@ -52,6 +52,19 @@ interface MusicSource {
     suspend fun fetchPlaylistTracks(playlistId: String): List<Track> = emptyList()
 
     /**
+     * 播放前把曲目信息交给音源。
+     * 在线平台某些版本的曲目取不到播放地址时，音源可以据此按歌名/歌手找替代版本。
+     * 默认忽略。
+     */
+    fun rememberTrack(track: Track) {}
+
+    /**
+     * 批量检测这些曲目在当前账号下能不能真的播。
+     * 返回 platformId -> 是否可播；默认不检测，返回空表示沿用曲目自带标记。
+     */
+    suspend fun checkPlayability(tracks: List<Track>): Map<String, Boolean> = emptyMap()
+
+    /**
      * 把平台内歌曲 ID 解析成当前可用的播放地址。
      * 会在播放器的加载线程上同步调用，所以不能有长耗时逻辑，
      * 在线音源应当缓存搜索结果里拿到的临时地址。

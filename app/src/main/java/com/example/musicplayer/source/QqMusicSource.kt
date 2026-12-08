@@ -27,6 +27,14 @@ class QqMusicSource : MusicSource {
 
     private val urlCache = ConcurrentHashMap<String, CachedUrl>()
 
+    private data class TrackInfo(val title: String, val artist: String)
+
+    /** 播放前记录的曲目信息，取址被拒时用来按歌名找可播版本。 */
+    private val trackInfo = ConcurrentHashMap<String, TrackInfo>()
+
+    /** 找不到替代版本时记一下，避免每次加载都重复搜索。 */
+    private val fallbackBlockedUntil = ConcurrentHashMap<String, Long>()
+
     /** vkey 接口要求带设备号，同一个号保持固定即可。 */
     private val guid = (1_000_000_000L + Random.nextLong(9_000_000_000L)).toString()
 
@@ -270,7 +278,47 @@ class QqMusicSource : MusicSource {
                 playable = isFreePlayable(song),
             )
         }
-        return@withContext applyRealPlayability(parsed)
+        return@withContext applyVerifiedPlayability(parsed)
+    }
+
+    /**
+     * 逐首确认能不能播：能直接取到地址、或者能找到同名替代版本的都算可播。
+     * 歌单接口里 pay_play=0 不代表真的能播（有的版本接口返回 104003），
+     * 所以导入时统一实测一次，不能播的在列表里置灰。
+     */
+    override suspend fun checkPlayability(tracks: List<Track>): Map<String, Boolean> =
+        withContext(Dispatchers.IO) {
+            val targets = tracks.filter { it.platform == platform }
+            if (targets.isEmpty()) return@withContext emptyMap()
+            targets.forEach { rememberTrack(it) }
+            val direct = runCatching { fetchPlayUrls(targets.map { it.platformId }) }
+                .getOrNull().orEmpty()
+            val result = HashMap<String, Boolean>(targets.size)
+            targets.forEach { track ->
+                if (direct.containsKey(track.platformId)) {
+                    result[track.platformId] = true
+                    return@forEach
+                }
+                // 受限版本再确认有没有同名可播版本；有就顺手把地址缓存下来
+                val fallback = fallbackPlayUrl(track.platformId)
+                if (fallback != null) {
+                    urlCache[track.platformId] = CachedUrl(
+                        fallback,
+                        System.currentTimeMillis() + CACHE_TTL_MS,
+                    )
+                }
+                result[track.platformId] = fallback != null
+            }
+            result
+        }
+
+    private suspend fun applyVerifiedPlayability(tracks: List<Track>): List<Track> {
+        val result = runCatching { checkPlayability(tracks) }.getOrNull() ?: return tracks
+        if (result.isEmpty()) return tracks
+        return tracks.map { track ->
+            val playable = result[track.platformId] ?: track.playable
+            if (playable == track.playable) track else track.copy(playable = playable)
+        }
     }
 
     /**
@@ -368,7 +416,9 @@ class QqMusicSource : MusicSource {
             return ResolvedAudio(Uri.parse(cached.url), MUSIC_HEADERS)
         }
 
-        val url = fetchPlayUrl(platformId) ?: throw IOException(
+        // 有些歌单存的是受限版本（vkey 返回 104003），
+        // 这时退回按歌名/歌手搜同名可播版本
+        val url = fetchPlayUrl(platformId) ?: fallbackPlayUrl(platformId) ?: throw IOException(
             if (QqCookieStore.isLoggedIn) {
                 "这首歌没有可用音源（可能需要会员或单独购买）"
             } else {
@@ -379,6 +429,97 @@ class QqMusicSource : MusicSource {
         urlCache[platformId] = CachedUrl(url, System.currentTimeMillis() + CACHE_TTL_MS)
         return ResolvedAudio(Uri.parse(url), MUSIC_HEADERS)
     }
+
+    override fun rememberTrack(track: Track) {
+        if (track.platform != platform) return
+        val title = track.title.trim()
+        if (title.isBlank()) return
+        trackInfo[track.platformId] = TrackInfo(title, track.artist)
+    }
+
+    private data class SearchCandidate(val mid: String, val title: String, val artist: String)
+
+    /**
+     * 取不到地址时的兜底：按「歌名 + 歌手」搜一次，挑同名且能取到 vkey 的版本。
+     * 只对已知歌名的曲目生效，搜不到就短暂记住失败，避免反复请求。
+     */
+    private fun fallbackPlayUrl(platformId: String): String? {
+        val blockedUntil = fallbackBlockedUntil[platformId] ?: 0L
+        if (blockedUntil > System.currentTimeMillis()) return null
+        val info = trackInfo[platformId] ?: return null
+
+        val candidates = runCatching {
+            fetchSearchCandidates("${info.title} ${info.artist}".trim())
+        }.getOrNull().orEmpty()
+        val wantedTitle = normalizeTitle(info.title)
+        val matched = candidates
+            .filter { it.mid != platformId }
+            .map { candidate ->
+                val title = normalizeTitle(candidate.title)
+                val score = when {
+                    title == wantedTitle -> 2
+                    title.contains(wantedTitle) || wantedTitle.contains(title) -> 1
+                    else -> 0
+                }
+                candidate to score
+            }
+            .filter { it.second > 0 }
+            .sortedByDescending { pair ->
+                pair.second + if (info.artist.isNotBlank() && pair.first.artist.contains(info.artist)) 1 else 0
+            }
+            .take(5)
+            .map { it.first }
+
+        val urls = if (matched.isEmpty()) {
+            emptyMap()
+        } else {
+            runCatching { fetchPlayUrls(matched.map { it.mid }) }.getOrNull().orEmpty()
+        }
+        val url = matched.firstNotNullOfOrNull { urls[it.mid] }
+        if (url == null) {
+            fallbackBlockedUntil[platformId] = System.currentTimeMillis() + FALLBACK_BLOCK_MS
+        }
+        return url
+    }
+
+    /** 同步搜索，供解析线程上的兜底逻辑使用。 */
+    private fun fetchSearchCandidates(query: String): List<SearchCandidate> {
+        val json = postJson(
+            JSONObject().put(
+                "req",
+                JSONObject()
+                    .put("module", "music.search.SearchCgiService")
+                    .put("method", "DoSearchForQQMusicDesktop")
+                    .put(
+                        "param",
+                        JSONObject()
+                            .put("grp", 1)
+                            .put("num_per_page", 30)
+                            .put("page_num", 1)
+                            .put("query", query)
+                            .put("search_type", 0),
+                    ),
+            ),
+        )
+        val songs = json.optJSONObject("req")
+            ?.optJSONObject("data")
+            ?.optJSONObject("body")
+            ?.optJSONObject("song")
+            ?.optJSONArray("list") ?: return emptyList()
+        return (0 until songs.length()).mapNotNull { index ->
+            val song = songs.optJSONObject(index) ?: return@mapNotNull null
+            val mid = song.optString("mid")
+            if (mid.isBlank()) return@mapNotNull null
+            SearchCandidate(
+                mid = mid,
+                title = song.optString("name"),
+                artist = joinArtists(song.optJSONArray("singer")),
+            )
+        }
+    }
+
+    private fun normalizeTitle(value: String): String =
+        value.replace(Regex("[\\s\\u3000]+"), "").lowercase()
 
     /** 取 vkey。登录后把 Cookie 和 uin 一起带上，会员/已购曲目才有 purl。 */
     private fun fetchPlayUrl(mid: String): String? {
@@ -487,6 +628,7 @@ class QqMusicSource : MusicSource {
         const val API_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
         const val TIMEOUT_MS = 8_000
         const val CACHE_TTL_MS = 10 * 60 * 1000L
+        const val FALLBACK_BLOCK_MS = 5 * 60 * 1000L
 
         val MUSIC_HEADERS = mapOf(
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +

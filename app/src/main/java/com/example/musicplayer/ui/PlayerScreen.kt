@@ -68,7 +68,7 @@ fun PlayerScreen(
     onTogglePlayPause: () -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
-    onToggleShuffle: () -> Unit,
+    onCyclePlayMode: () -> Unit,
     onSeek: (Long) -> Unit,
     onShowQueue: () -> Unit,
 ) {
@@ -154,9 +154,9 @@ fun PlayerScreen(
             )
             Spacer(modifier = Modifier.height(8.dp))
             PlayerControls(
-                shuffleEnabled = state.shuffleEnabled,
+                playMode = state.playMode,
                 isPlaying = state.isPlaying,
-                onToggleShuffle = onToggleShuffle,
+                onCyclePlayMode = onCyclePlayMode,
                 onPrevious = onPrevious,
                 onTogglePlayPause = onTogglePlayPause,
                 onNext = onNext,
@@ -322,12 +322,12 @@ private fun PlayerProgress(
     }
 }
 
-/** 从左到右：随机/顺序、上一首、播放/暂停、下一首、播放列表。 */
+/** 从左到右：播放模式（顺序/随机/单曲循环）、上一首、播放/暂停、下一首、播放列表。 */
 @Composable
 private fun PlayerControls(
-    shuffleEnabled: Boolean,
+    playMode: Int,
     isPlaying: Boolean,
-    onToggleShuffle: () -> Unit,
+    onCyclePlayMode: () -> Unit,
     onPrevious: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
@@ -338,13 +338,13 @@ private fun PlayerControls(
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = onToggleShuffle) {
+        IconButton(onClick = onCyclePlayMode) {
             GlyphIcon(
-                glyph = Glyph.Shuffle,
-                tint = if (shuffleEnabled) {
-                    MaterialTheme.colorScheme.primary
-                } else {
+                glyph = playModeGlyph(playMode),
+                tint = if (playMode == PLAY_MODE_SEQUENTIAL) {
                     MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.primary
                 },
                 iconSize = 24.dp,
             )
@@ -376,7 +376,14 @@ private fun PlayerControls(
  * 没有引入 material-icons-extended，这里直接用 Canvas 画，
  * 免得为一个图标库多拉一份依赖。
  */
-internal enum class Glyph { Play, Pause, Previous, Next, Shuffle, Queue, Down }
+internal enum class Glyph { Play, Pause, Previous, Next, Shuffle, Queue, Down, Repeat, RepeatOne }
+
+/** 播放模式对应的图标。 */
+internal fun playModeGlyph(playMode: Int): Glyph = when (playMode) {
+    PLAY_MODE_SHUFFLE -> Glyph.Shuffle
+    PLAY_MODE_REPEAT_ONE -> Glyph.RepeatOne
+    else -> Glyph.Repeat
+}
 
 @Composable
 internal fun GlyphIcon(glyph: Glyph, tint: Color, iconSize: Dp) {
@@ -435,6 +442,23 @@ internal fun GlyphIcon(glyph: Glyph, tint: Color, iconSize: Dp) {
                 drawLine(tint, Offset(w * 0.46f, h * 0.72f), Offset(w * 0.78f, h * 0.30f), line, StrokeCap.Round)
                 drawLine(tint, Offset(w * 0.78f, h * 0.30f), Offset(w * 0.75f, h * 0.45f), line, StrokeCap.Round)
                 drawLine(tint, Offset(w * 0.78f, h * 0.30f), Offset(w * 0.64f, h * 0.32f), line, StrokeCap.Round)
+            }
+
+            Glyph.Repeat, Glyph.RepeatOne -> {
+                // 圆角回环 + 右上角箭头，表示列表循环；单曲循环再在中间画一个「1」
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.18f, h * 0.26f),
+                    size = Size(w * 0.64f, h * 0.48f),
+                    cornerRadius = CornerRadius(w * 0.20f),
+                    style = Stroke(width = line, cap = StrokeCap.Round),
+                )
+                drawLine(tint, Offset(w * 0.58f, h * 0.17f), Offset(w * 0.78f, h * 0.26f), line, StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.78f, h * 0.26f), Offset(w * 0.69f, h * 0.41f), line, StrokeCap.Round)
+                if (glyph == Glyph.RepeatOne) {
+                    drawLine(tint, Offset(w * 0.50f, h * 0.40f), Offset(w * 0.50f, h * 0.60f), line, StrokeCap.Round)
+                    drawLine(tint, Offset(w * 0.43f, h * 0.46f), Offset(w * 0.50f, h * 0.40f), line, StrokeCap.Round)
+                }
             }
 
             Glyph.Queue -> {

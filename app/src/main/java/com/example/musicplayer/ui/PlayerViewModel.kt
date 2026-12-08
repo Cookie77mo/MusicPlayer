@@ -61,6 +61,15 @@ data class ImportDraft(
     val isVideo: Boolean,
 )
 
+/** 播放模式：顺序播放（整张列表循环）。 */
+const val PLAY_MODE_SEQUENTIAL = 0
+
+/** 播放模式：随机播放。 */
+const val PLAY_MODE_SHUFFLE = 1
+
+/** 播放模式：单曲循环。 */
+const val PLAY_MODE_REPEAT_ONE = 2
+
 data class PlayerUiState(
     val selectedTab: Int = 0,
     val query: String = "",
@@ -83,8 +92,8 @@ data class PlayerUiState(
     val positionMs: Long = 0L,
     /** 当前歌曲总时长；播放器还没读出时用歌曲自带的时长兜底。 */
     val durationMs: Long = 0L,
-    /** 随机播放开关，跟随播放器实际的 shuffle 状态。 */
-    val shuffleEnabled: Boolean = false,
+    /** 播放模式：顺序 / 随机 / 单曲循环，见 [PLAY_MODE_SEQUENTIAL] 等常量。 */
+    val playMode: Int = PLAY_MODE_SEQUENTIAL,
     val hasNeteaseCookie: Boolean = false,
     val neteaseNickname: String? = null,
     val cookieMessage: String = "",
@@ -132,6 +141,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val onlineSources = listOf(neteaseSource, qqSource)
 
     private val playlistRepository = PlaylistRepository(application)
+
+    /** 本次运行已经重新检测过可播性的歌单，避免每次打开都重复请求。 */
+    private val verifiedPlaylists = mutableSetOf<String>()
 
     /** 本地歌曲用户改过的歌名/歌手/封面。 */
     private val trackOverrides = TrackOverrideStore(application)
@@ -181,7 +193,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
-            _uiState.update { it.copy(shuffleEnabled = shuffleModeEnabled) }
+            _uiState.update { it.copy(playMode = playModeOf(controller ?: return)) }
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            _uiState.update { it.copy(playMode = playModeOf(controller ?: return)) }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -660,6 +676,36 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openPlaylist(playlistId: String) {
         _uiState.update { it.copy(openedPlaylistId = playlistId) }
+        verifyPlaylistPlayability(playlistId)
+    }
+
+    /**
+     * 打开导入的 QQ 歌单时在后台重新检测一遍可播性。
+     * 导入时的标记可能不准（有的版本 pay_play=0 但接口实际返回无权限），
+     * 检测完刷新列表，不能播的会显示成灰色。
+     */
+    private fun verifyPlaylistPlayability(playlistId: String) {
+        val playlist = _uiState.value.playlists.firstOrNull { it.id == playlistId } ?: return
+        if (playlist.sourcePlatform != Track.PLATFORM_QQ) return
+        if (playlist.tracks.isEmpty() || !verifiedPlaylists.add(playlistId)) return
+
+        viewModelScope.launch {
+            val result = runCatching {
+                sourceForPlatform(Track.PLATFORM_QQ).checkPlayability(playlist.tracks)
+            }.getOrElse {
+                verifiedPlaylists.remove(playlistId)
+                return@launch
+            }
+            if (result.isEmpty()) return@launch
+
+            val playableByMediaId = playlist.tracks.associate { track ->
+                track.mediaId to (result[track.platformId] ?: track.playable)
+            }
+            withContext(Dispatchers.IO) {
+                playlistRepository.updatePlayable(playlistId, playableByMediaId)
+            }
+            refreshPlaylists()
+        }
     }
 
     fun closePlaylist() {
@@ -846,8 +892,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val mediaController = controller ?: return
         if (tracks.isEmpty() || index !in tracks.indices) return
 
-        // 保留用户当前的顺序/随机选择，整张列表放完后再从头循环
-        mediaController.repeatMode = Player.REPEAT_MODE_ALL
+        // 沿用用户当前选择的播放模式（顺序/随机/单曲循环）
+        applyPlayMode(mediaController, _uiState.value.playMode)
+
+        // 把曲目信息交给音源：QQ 上有些版本取不到地址，音源会按歌名找可播版本
+        tracks.forEach { MusicSourceRegistry.get(it.platform)?.rememberTrack(it) }
 
         // 整张列表一次性交给播放器，这样一首放完会自动接下一首（顺序连播）
         val items = tracks.map { it.toMediaItem() }
@@ -858,7 +907,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 queue = tracks,
                 queueIndex = mediaController.currentMediaItemIndex.coerceAtLeast(0),
-                shuffleEnabled = mediaController.shuffleModeEnabled,
+                playMode = playModeOf(mediaController),
             )
         }
     }
@@ -942,11 +991,41 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         controller?.seekToNextMediaItem()
     }
 
-    /** 切换顺序/随机播放。随机用的是播放器自带的 shuffle，不用改动队列数据。 */
-    fun toggleShuffle() {
+    /** 按「顺序 → 随机 → 单曲循环」轮换播放模式。 */
+    fun cyclePlayMode() {
         val mediaController = controller ?: return
-        mediaController.shuffleModeEnabled = !mediaController.shuffleModeEnabled
-        _uiState.update { it.copy(shuffleEnabled = mediaController.shuffleModeEnabled) }
+        val next = when (_uiState.value.playMode) {
+            PLAY_MODE_SEQUENTIAL -> PLAY_MODE_SHUFFLE
+            PLAY_MODE_SHUFFLE -> PLAY_MODE_REPEAT_ONE
+            else -> PLAY_MODE_SEQUENTIAL
+        }
+        applyPlayMode(mediaController, next)
+        _uiState.update { it.copy(playMode = next) }
+    }
+
+    /** 把三种播放模式翻译成播放器实际的 shuffle / repeat 设置。 */
+    private fun applyPlayMode(mediaController: Player, mode: Int) {
+        when (mode) {
+            PLAY_MODE_SHUFFLE -> {
+                mediaController.shuffleModeEnabled = true
+                mediaController.repeatMode = Player.REPEAT_MODE_ALL
+            }
+            PLAY_MODE_REPEAT_ONE -> {
+                mediaController.shuffleModeEnabled = false
+                mediaController.repeatMode = Player.REPEAT_MODE_ONE
+            }
+            else -> {
+                mediaController.shuffleModeEnabled = false
+                mediaController.repeatMode = Player.REPEAT_MODE_ALL
+            }
+        }
+    }
+
+    /** 反过来从播放器状态推断当前模式。 */
+    private fun playModeOf(mediaController: Player): Int = when {
+        mediaController.repeatMode == Player.REPEAT_MODE_ONE -> PLAY_MODE_REPEAT_ONE
+        mediaController.shuffleModeEnabled -> PLAY_MODE_SHUFFLE
+        else -> PLAY_MODE_SEQUENTIAL
     }
 
     private fun updateNowPlaying() {
@@ -958,7 +1037,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 currentArtist = metadata?.artist?.toString(),
                 isPlaying = mediaController.isPlaying,
                 queueIndex = mediaController.currentMediaItemIndex.coerceAtLeast(0),
-                shuffleEnabled = mediaController.shuffleModeEnabled,
+                playMode = playModeOf(mediaController),
             )
         }
         updateProgress(mediaController)
@@ -1019,7 +1098,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
         /** 播了 3 秒以上按「上一首」回到本首开头，刚开头才真的切歌。 */
         private const val PREVIOUS_RESTART_MS = 3_000L
-
         /** 歌手名命中的权重，比歌名低一点。 */
         private const val ARTIST_WEIGHT = 0.9
         private const val EXACT_SCORE = 1.0

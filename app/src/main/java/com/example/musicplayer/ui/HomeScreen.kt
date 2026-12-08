@@ -204,7 +204,7 @@ fun HomeScreen(viewModel: PlayerViewModel = viewModel()) {
                     state = state,
                     onTogglePlayPause = viewModel::togglePlayPause,
                     onNext = viewModel::playNext,
-                    onToggleShuffle = viewModel::toggleShuffle,
+                    onCyclePlayMode = viewModel::cyclePlayMode,
                     onShowQueue = { showQueue = true },
                     onOpenPlayer = { showPlayer = true },
                 )
@@ -221,7 +221,7 @@ fun HomeScreen(viewModel: PlayerViewModel = viewModel()) {
                     onTogglePlayPause = viewModel::togglePlayPause,
                     onPrevious = viewModel::playPrevious,
                     onNext = viewModel::playNext,
-                    onToggleShuffle = viewModel::toggleShuffle,
+                    onCyclePlayMode = viewModel::cyclePlayMode,
                     onSeek = viewModel::seekTo,
                     onShowQueue = { showQueue = true },
                 )
@@ -1696,7 +1696,7 @@ private fun NowPlayingBar(
     state: PlayerUiState,
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
-    onToggleShuffle: () -> Unit,
+    onCyclePlayMode: () -> Unit,
     onShowQueue: () -> Unit,
     onOpenPlayer: () -> Unit,
 ) {
@@ -1731,13 +1731,13 @@ private fun NowPlayingBar(
                 )
             }
             // 图标按钮比文字按钮窄得多，窄屏上歌名也能显示出来
-            IconButton(onClick = onToggleShuffle) {
+            IconButton(onClick = onCyclePlayMode) {
                 GlyphIcon(
-                    glyph = Glyph.Shuffle,
-                    tint = if (state.shuffleEnabled) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
+                    glyph = playModeGlyph(state.playMode),
+                    tint = if (state.playMode == PLAY_MODE_SEQUENTIAL) {
                         MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.primary
                     },
                     iconSize = 22.dp,
                 )

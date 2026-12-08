@@ -162,6 +162,23 @@ class PlaylistRepository(context: Context) {
     }
 
     /** 歌曲被删除后，从所有歌单里去掉它。 */
+    /** 批量更新曲目可播放标记（按 mediaId），用于打开歌单时重新检测。 */
+    fun updatePlayable(playlistId: String, playableByMediaId: Map<String, Boolean>) {
+        if (playableByMediaId.isEmpty()) return
+        val playlists = load()
+        val index = playlists.indexOfFirst { it.id == playlistId }
+        if (index < 0) return
+
+        val updated = playlists.toMutableList()
+        updated[index] = playlists[index].copy(
+            tracks = playlists[index].tracks.map { track ->
+                val playable = playableByMediaId[track.mediaId] ?: return@map track
+                if (playable == track.playable) track else track.copy(playable = playable)
+            },
+        )
+        save(updated)
+    }
+
     fun removeTrackEverywhere(mediaId: String) {
         val playlists = load()
         var changed = false
@@ -176,8 +193,7 @@ class PlaylistRepository(context: Context) {
         if (changed) save(updated)
     }
 
-    fun removeTrack(playlistId: String, mediaId: String) {
-        val playlists = load()
+    fun removeTrack(playlistId: String, mediaId: String) {        val playlists = load()
         val index = playlists.indexOfFirst { it.id == playlistId }
         if (index < 0) return
 
